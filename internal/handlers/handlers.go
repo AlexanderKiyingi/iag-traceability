@@ -19,6 +19,7 @@ import (
 	"iag-traceability/backend/internal/metrics"
 	"iag-traceability/backend/internal/middleware"
 	"iag-traceability/backend/internal/notify"
+	"iag-traceability/backend/internal/scmsync"
 	"iag-traceability/backend/internal/store"
 	"iag-traceability/backend/internal/story"
 )
@@ -34,6 +35,13 @@ type API struct {
 	Anchor *anchor.Service
 	// Notify raises operational alerts by email. nil disables them.
 	Notify *notify.Publisher
+	// SCMSync reports the SCM copy's health; nil when the copy is off.
+	SCMSync SCMSyncHealth
+}
+
+// SCMSyncHealth is satisfied by *scmsync.Syncer.
+type SCMSyncHealth interface {
+	Health() scmsync.Health
 }
 
 const (

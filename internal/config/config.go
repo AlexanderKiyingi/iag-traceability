@@ -45,6 +45,9 @@ type Config struct {
 	KafkaSupplyChainTopic string
 	KafkaProductionTopic  string
 	KafkaQualityTopic     string
+	// KafkaOperationsTopic is the shared iag.operations topic, read for
+	// warehouse stock movements of coffee batches. Empty disables it.
+	KafkaOperationsTopic string
 
 	PublicRateLimitPerMin   float64
 	PublicRateBurst         int
@@ -161,6 +164,7 @@ func Load() (*Config, error) {
 		KafkaSupplyChainTopic:   getenv("KAFKA_SUPPLY_CHAIN_TOPIC", "iag.supply-chain"),
 		KafkaProductionTopic:    getenv("KAFKA_PRODUCTION_TOPIC", "iag.production"),
 		KafkaQualityTopic:       getenv("KAFKA_QUALITY_TOPIC", "iag.quality"),
+		KafkaOperationsTopic:    getenv("KAFKA_OPERATIONS_TOPIC", "iag.operations"),
 		PublicRateLimitPerMin:   getEnvFloat("PUBLIC_RATE_LIMIT", 60),
 		PublicRateBurst:         getEnvInt("PUBLIC_RATE_BURST", 10),
 		CacheTTL:                getEnvDuration("CACHE_TTL", "5m"),

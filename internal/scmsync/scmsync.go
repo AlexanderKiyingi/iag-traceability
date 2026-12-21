@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -69,7 +70,17 @@ type Syncer struct {
 	// story.AfterAppend.
 	AfterAppend func(ctx context.Context, st *store.Store, ev store.TraceEvent)
 
-	ticks int
+	// Alert, when set, is called after a tick that leaves the copy unhealthy
+	// (see Health). It must throttle repeats itself.
+	Alert func(ctx context.Context, title, body string)
+	// LagAlert and FailAlert are the unhealthy thresholds; zero means 15
+	// minutes behind SCM and 3 failed ticks in a row.
+	LagAlert  time.Duration
+	FailAlert int
+
+	ticks  int
+	mu     sync.Mutex
+	health Health
 }
 
 // New returns a Syncer with the default tuning.

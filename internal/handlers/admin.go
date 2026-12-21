@@ -39,6 +39,14 @@ func (a *API) AdminMonitoringSummary(c *gin.Context) {
 	if a.ConsumerMetrics != nil {
 		summary["consumer"] = a.ConsumerMetrics.Snapshot()
 	}
+	// How far the copy of SCM's custody events is behind SCM. Null when the
+	// copy is off; on a replica that never held the sync lock last_run_at is
+	// null and another replica has the live reading.
+	if a.SCMSync != nil {
+		summary["scm_sync"] = a.SCMSync.Health()
+	} else {
+		summary["scm_sync"] = nil
+	}
 	c.JSON(http.StatusOK, summary)
 }
 

@@ -346,3 +346,31 @@ func TestOneReplicaAtATime_Integration(t *testing.T) {
 		t.Fatalf("after unlock: %v", err)
 	}
 }
+
+// TestHealthAfterTicks_Integration: a caught-up copy reads 0 lag and healthy;
+// a mark far behind SCM's newest event raises the alert.
+func TestHealthAfterTicks_Integration(t *testing.T) {
+	f := setup(t, false)
+	ctx := context.Background()
+	f.seedBasic(t)
+	var alerts int
+	s := New(f.pool, f.st)
+	s.Alert = func(context.Context, string, string) { alerts++ }
+
+	s.safeTick(ctx)
+	h := s.Health()
+	if h.LastOKAt == nil || h.ConsecutiveFailures != 0 || h.LagSeconds != 0 || h.Unhealthy || alerts != 0 {
+		t.Fatalf("caught up: %+v alerts=%d", h, alerts)
+	}
+
+	// Pretend the copy stalled an hour before SCM's newest event.
+	if _, err := f.pool.Exec(ctx, `UPDATE scm_sync_state SET last_created_at =
+		(SELECT max(created_at) FROM public.trace_events) - interval '1 hour'`); err != nil {
+		t.Fatal(err)
+	}
+	s.recordTick(ctx, nil)
+	h = s.Health()
+	if h.LagSeconds < 3590 || !h.Unhealthy || alerts != 1 {
+		t.Fatalf("stalled: %+v alerts=%d", h, alerts)
+	}
+}

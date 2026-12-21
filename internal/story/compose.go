@@ -93,7 +93,7 @@ func composeLotProjection(ctx context.Context, st *store.Store, scm *scmclient.C
 	story := map[string]any{
 		"brand":      "IAG Africa Coffee Park",
 		"public_url": publicURL,
-		"standards":  []string{"ISO 22005:2007", "GS1 EPCIS 2.0", "EU Reg. 2023/1115", "SCA Protocol"},
+		"standards":  PublicStandards(),
 		"product":    map[string]any{"origin_country": "Uganda"},
 		"lot":        map[string]any{"business_id": lotBusinessID},
 	}
