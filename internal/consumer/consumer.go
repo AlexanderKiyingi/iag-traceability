@@ -3,6 +3,7 @@ package consumer
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"strings"
 	"time"
@@ -27,7 +28,15 @@ type Config struct {
 	// coffee batch number are recorded from it; everything else is skipped
 	// without a dead-letter, because almost all of it is not ours.
 	OperationsTopic string
+	// SCMCopied is true when this service copies SCM's custody events from
+	// SCM's own trace_events table (scmsync). SCM then also announces the same
+	// facts on Kafka under unrelated event ids, so the overlapping Kafka
+	// events are skipped (see copiedFromSCM) rather than recorded twice.
+	SCMCopied bool
 }
+
+// scmSource is the CloudEvent source SCM stamps on its events.
+const scmSource = "iag.supply-chain"
 
 // StoryPublisher emits the lot story-updated event. Satisfied by
 // *kafkabus.Publisher; an interface here keeps the consumer decoupled/testable.
@@ -91,10 +100,11 @@ func (c *Consumer) Run(ctx context.Context) error {
 }
 
 type cloudEvent struct {
-	ID   string         `json:"id"`
-	Type string         `json:"type"`
-	Time string         `json:"time"`
-	Data map[string]any `json:"data"`
+	ID     string         `json:"id"`
+	Type   string         `json:"type"`
+	Source string         `json:"source"`
+	Time   string         `json:"time"`
+	Data   map[string]any `json:"data"`
 }
 
 func (c *Consumer) handleMessage(ctx context.Context, msg kafka.Message) error {
@@ -120,7 +130,7 @@ func (c *Consumer) handleMessage(ctx context.Context, msg kafka.Message) error {
 	// Events that are not ours are dropped before any database work: the
 	// shared operations topic is busy, and a dedupe row per foreign event
 	// would grow kafka_dedupe for nothing. Skipping is idempotent.
-	if c.notOurs(msg.Topic, eventType, env.Data) {
+	if c.notOurs(msg.Topic, eventType, env.Data) || c.copiedFromSCM(env.Source, eventType) {
 		c.metrics.IncSkipped()
 		return nil
 	}
@@ -161,11 +171,59 @@ func (c *Consumer) projectEvent(ctx context.Context, eventID, eventType, topic s
 // shared operations topic (expected, not contract drift, so no dead-letter),
 // and stock moves of non-coffee stock, which carry no batch number.
 func (c *Consumer) notOurs(topic, eventType string, data map[string]any) bool {
+	if eventType == "mes.run.completed" && processHasOwnCompletion(data) {
+		// Production sends the process's own completion event (wet mill,
+		// drying, dry mill, roast) beside the generic one; that one is kept.
+		return true
+	}
 	mappedType, _, entityID := mapEvent(eventType, data)
 	if mappedType == "" {
 		return c.isSharedTopic(topic)
 	}
 	return entityID == "" && skipWithoutEntity(eventType)
+}
+
+// copiedFromSCM reports SCM's Kafka copies of facts SCM also writes to its own
+// trace_events table: stage changes, cherry intake and QR publish. While the
+// scmsync copy runs, those rows arrive through it (keyed scm-migrate:<row id>)
+// and SCM's Kafka event, which carries a fresh random id, would add each fact
+// a second time, in the hash chain too, where it can never be removed.
+// Only SCM's own events are matched: this service publishes
+// scm.lot.qr_published itself (source iag.traceability), and reading that
+// back is how its QR publishes are recorded.
+func (c *Consumer) copiedFromSCM(source, eventType string) bool {
+	if !c.cfg.SCMCopied || strings.TrimSpace(source) != scmSource {
+		return false
+	}
+	switch eventType {
+	case "scm.batch.stage_changed", "scm.intake.received", "scm.lot.qr_published":
+		return true
+	}
+	return false
+}
+
+// processHasOwnCompletion reports a production run whose process has its own
+// completion event, so mes.run.completed for it is a duplicate.
+func processHasOwnCompletion(data map[string]any) bool {
+	p, _ := strField(data, "process")
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "wetmill", "wet", "drying", "dry", "drymill", "roast":
+		return true
+	}
+	return false
+}
+
+// idempotencyKeyFor is the event id, except where a publisher sends one fact
+// as several events: production sends mes.run.completed twice for a process
+// without its own completion event (generic process event + generic run
+// event), with different ids but the same run and version.
+func idempotencyKeyFor(eventID, eventType string, data map[string]any) string {
+	if eventType == "mes.run.completed" {
+		if run, ok := strField(data, "run_id"); ok {
+			return fmt.Sprintf("mes.run.completed:%s:%v", run, data["version"])
+		}
+	}
+	return eventID
 }
 
 // eventTime is the event's own CloudEvent time when it parses and is not in
@@ -200,7 +258,7 @@ func (c *Consumer) projectEventAt(ctx context.Context, eventID, eventType, topic
 		c.deadLetter(ctx, eventID, topic, eventType, "unmapped_event_type", data)
 		return nil
 	}
-	idemKey := eventID
+	idemKey := idempotencyKeyFor(eventID, eventType, data)
 	_, err := c.store.AppendEvent(ctx, store.AppendEventInput{
 		OccurredAt:       occurred,
 		EventType:        mappedType,
@@ -375,6 +433,27 @@ func mapEvent(eventType string, data map[string]any) (mappedType, entityType, en
 		// Sent only once a person has signed the release.
 		bid, _ := strField(data, "batch_business_id")
 		return "QC_RELEASED", "batch", bid
+	case "scm.lot.qr_revoked":
+		// Sent by this service when a QR is revoked; reading it back is how
+		// the revoke is recorded (it was dead-lettered before).
+		lid, _ := strField(data, "lot_business_id")
+		return "LOT_QR_REVOKED", "lot", lid
+	case "mes.roast.started":
+		bid, _ := strField(data, "batch_business_id")
+		return "ROAST_STARTED", "batch", bid
+	case "mes.roast.completed":
+		bid, _ := strField(data, "batch_business_id")
+		return "ROAST_COMPLETE", "batch", bid
+	case "mes.stage.advanced":
+		// A run moving between stages, and the start of any process other
+		// than wet mill, drying and roast (hulling, grading, packing...).
+		bid, _ := strField(data, "batch_business_id")
+		return "STAGE_ADVANCED", "batch", bid
+	case "mes.run.completed":
+		// Only for processes without their own completion event; the rest
+		// are skipped by notOurs.
+		bid, _ := strField(data, "batch_business_id")
+		return "RUN_COMPLETE", "batch", bid
 	case "warehouse.movement.posted":
 		// Every warehouse stock move (receipt, issue, transfer, production
 		// consume/output, pick, adjustment) goes through this one event, so
