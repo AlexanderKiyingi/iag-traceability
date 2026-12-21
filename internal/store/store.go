@@ -397,3 +397,48 @@ func (s *Store) LotHasCOA(ctx context.Context, lotBusinessID string) (bool, erro
 func (s *Store) Ping(ctx context.Context) error {
 	return s.pool.Ping(ctx)
 }
+
+// BatchesOnQCHold returns the batches of a lot whose latest QC decision is a
+// hold (qc.batch.held: hold, reject or rework), in business-id order. A batch
+// with no QC decision at all is not on hold: lab grading and the CoA are
+// checked by the other publish gates.
+//
+// The lot's batches are the ones its LOT_ASSEMBLED events list, plus
+// extraBatchIDs (the batch list SCM returns for the lot, when SCM is reachable),
+// so a lot assembled before this service saw its event is still covered.
+func (s *Store) BatchesOnQCHold(ctx context.Context, lotBusinessID string, extraBatchIDs []string) ([]string, error) {
+	if extraBatchIDs == nil {
+		extraBatchIDs = []string{}
+	}
+	rows, err := s.pool.Query(ctx, `
+		WITH lot_batches AS (
+			SELECT jsonb_array_elements_text(related_ids->'batch_business_ids') AS bid
+			FROM trace_events
+			WHERE event_type = 'LOT_ASSEMBLED' AND entity_type = 'lot' AND entity_business_id = $1
+			  AND jsonb_typeof(related_ids->'batch_business_ids') = 'array'
+			UNION
+			SELECT unnest($2::text[])
+		), latest AS (
+			SELECT DISTINCT ON (entity_business_id) entity_business_id, event_type
+			FROM trace_events
+			WHERE entity_type = 'batch'
+			  AND event_type IN ('QC_HELD', 'QC_RELEASED')
+			  AND entity_business_id IN (SELECT bid FROM lot_batches)
+			ORDER BY entity_business_id, occurred_at DESC, created_at DESC
+		)
+		SELECT entity_business_id FROM latest WHERE event_type = 'QC_HELD'
+		ORDER BY entity_business_id`, lotBusinessID, extraBatchIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
+}

@@ -141,6 +141,7 @@ func main() {
 			SupplyChainTopic: cfg.KafkaSupplyChainTopic,
 			ProductionTopic:  cfg.KafkaProductionTopic,
 			QualityTopic:     cfg.KafkaQualityTopic,
+			OperationsTopic:  cfg.KafkaOperationsTopic,
 			// Story-updated events from projections are enqueued to the
 			// transactional outbox and delivered by the relay below.
 		}, st, scm, consumerMetrics, kafkabus.NewOutboxEmitter(st))
@@ -158,8 +159,9 @@ func main() {
 	// SCM custody sync: copy SCM's public.trace_events / lot_qr_codes in, since
 	// nothing relays SCM's outbox and service auth is refused. Errors are
 	// logged and retried each tick; they never stop the server.
+	var scmSyncer *scmsync.Syncer
 	if cfg.SCMSyncEnabled {
-		startSCMSync(ctx, cfg, pool, st)
+		scmSyncer = startSCMSync(ctx, cfg, pool, st, notifier)
 	}
 
 	// L2 notarization / L3 anchoring. Opt-in (ANCHOR_ENABLED): a signer attests a
@@ -199,6 +201,12 @@ func main() {
 		QRCache:         qrCache,
 		ConsumerMetrics: consumerMetrics,
 		Anchor:          anchorSvc,
+		// Was never set, so the compliance-gate-unavailable alert in
+		// PublishLotQR could not fire.
+		Notify: notifier,
+	}
+	if scmSyncer != nil {
+		api.SCMSync = scmSyncer
 	}
 	if !cfg.LocalEnvironment() && !cfg.PublicTraceURLConfigured() {
 		log.Printf("traceability: PUBLIC_TRACE_BASE_URL is %q — QR publishing is refused until it is set to the public trace address", cfg.PublicTraceBaseURL)
@@ -344,7 +352,7 @@ func anchorJobLoop(ctx context.Context, svc *anchor.Service, interval time.Durat
 
 // startSCMSync wires the background SCM sync. A missing or unreachable SCM
 // database is logged, not fatal.
-func startSCMSync(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, st *store.Store) {
+func startSCMSync(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, st *store.Store, notifier *notify.Publisher) *scmsync.Syncer {
 	source := pool
 	switch {
 	case cfg.SCMSyncSameDB:
@@ -353,14 +361,23 @@ func startSCMSync(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, s
 		scmPool, err := pgxpool.New(ctx, cfg.SCMDatabaseURL)
 		if err != nil {
 			log.Printf("[scm-sync] disabled: SCM_DATABASE_URL: %v", err)
-			return
+			return nil
 		}
 		source = scmPool
 		go func() { <-ctx.Done(); scmPool.Close() }()
 		log.Printf("[scm-sync] ENABLED (SCM_DATABASE_URL, every %s)", cfg.SCMSyncInterval)
 	default:
 		log.Printf("[scm-sync] disabled: SCM_SYNC_SAME_DB=false and SCM_DATABASE_URL is empty")
-		return
+		return nil
 	}
-	go scmsync.New(source, st).Loop(ctx, cfg.SCMSyncInterval)
+	syncer := scmsync.New(source, st)
+	syncer.Alert = func(actx context.Context, title, body string) {
+		notifier.AlertOnce(actx, "scm-sync-unhealthy", title, body, scmSyncAlertWindow)
+	}
+	go syncer.Loop(ctx, cfg.SCMSyncInterval)
+	return syncer
 }
+
+// scmSyncAlertWindow throttles the SCM-copy alert: one mail per hour while the
+// copy stays unhealthy.
+const scmSyncAlertWindow = time.Hour

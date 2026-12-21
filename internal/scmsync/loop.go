@@ -39,9 +39,18 @@ func (s *Syncer) safeTick(ctx context.Context) {
 	switch {
 	case errors.Is(err, ErrLocked):
 		// Another replica is syncing; nothing to do.
+		return
 	case err != nil:
 		log.Printf("[scm-sync] tick failed (will retry next tick): %v (%s)", err, res)
 	default:
 		log.Printf("[scm-sync] tick ok: %s", res)
+	}
+	// Own context: tctx may have run out on a slow tick, and the health
+	// reading matters most exactly then.
+	hctx, hcancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer hcancel()
+	s.recordTick(hctx, err)
+	if h := s.Health(); h.LagSeconds > 0 {
+		log.Printf("[scm-sync] lag=%.0fs", h.LagSeconds)
 	}
 }

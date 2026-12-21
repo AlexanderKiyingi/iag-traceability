@@ -22,6 +22,11 @@ type Config struct {
 	SupplyChainTopic string
 	ProductionTopic  string
 	QualityTopic     string
+	// OperationsTopic is iag.operations, shared by warehouse, DMS, ERP, fleet,
+	// MES, procurement and others. Only warehouse stock movements that carry a
+	// coffee batch number are recorded from it; everything else is skipped
+	// without a dead-letter, because almost all of it is not ours.
+	OperationsTopic string
 }
 
 // StoryPublisher emits the lot story-updated event. Satisfied by
@@ -50,7 +55,7 @@ func (c *Consumer) Run(ctx context.Context) error {
 		log.Printf("traceability consumer: KAFKA_BROKERS unset — skipping")
 		return nil
 	}
-	topics := uniqueTopics(c.cfg.SupplyChainTopic, c.cfg.ProductionTopic, c.cfg.QualityTopic)
+	topics := uniqueTopics(c.cfg.SupplyChainTopic, c.cfg.ProductionTopic, c.cfg.QualityTopic, c.cfg.OperationsTopic)
 	if len(topics) == 0 {
 		return nil
 	}
@@ -108,6 +113,18 @@ func (c *Consumer) handleMessage(ctx context.Context, msg kafka.Message) error {
 		}
 	}
 
+	eventType := env.Type
+	if eventType == "" {
+		eventType = string(msg.Key)
+	}
+	// Events that are not ours are dropped before any database work: the
+	// shared operations topic is busy, and a dedupe row per foreign event
+	// would grow kafka_dedupe for nothing. Skipping is idempotent.
+	if c.notOurs(msg.Topic, eventType, env.Data) {
+		c.metrics.IncSkipped()
+		return nil
+	}
+
 	// Dedupe is a read-then-mark, not an insert-up-front: we only record the
 	// event as seen AFTER projection succeeds. Inserting up front meant a
 	// projection failure (which doesn't commit the Kafka offset) would be
@@ -126,11 +143,7 @@ func (c *Consumer) handleMessage(ctx context.Context, msg kafka.Message) error {
 	}
 	c.metrics.IncConsumed()
 
-	eventType := env.Type
-	if eventType == "" {
-		eventType = string(msg.Key)
-	}
-	if err := c.projectEvent(ctx, eventID, eventType, msg.Topic, env.Data); err != nil {
+	if err := c.projectEventAt(ctx, eventID, eventType, msg.Topic, env.Data, eventTime(env.Time, time.Now().UTC())); err != nil {
 		return err
 	}
 
@@ -141,10 +154,43 @@ func (c *Consumer) handleMessage(ctx context.Context, msg kafka.Message) error {
 }
 
 func (c *Consumer) projectEvent(ctx context.Context, eventID, eventType, topic string, data map[string]any) error {
+	return c.projectEventAt(ctx, eventID, eventType, topic, data, time.Now().UTC())
+}
+
+// notOurs reports events read but not recorded: other services' events on the
+// shared operations topic (expected, not contract drift, so no dead-letter),
+// and stock moves of non-coffee stock, which carry no batch number.
+func (c *Consumer) notOurs(topic, eventType string, data map[string]any) bool {
+	mappedType, _, entityID := mapEvent(eventType, data)
+	if mappedType == "" {
+		return c.isSharedTopic(topic)
+	}
+	return entityID == "" && skipWithoutEntity(eventType)
+}
+
+// eventTime is the event's own CloudEvent time when it parses and is not in
+// the future, else now. Matters when a topic is first subscribed and its
+// retained history is read: those events happened then, not now.
+func eventTime(raw string, now time.Time) time.Time {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return now
+	}
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil || t.After(now.Add(5*time.Minute)) {
+		return now
+	}
+	return t.UTC()
+}
+
+func (c *Consumer) projectEventAt(ctx context.Context, eventID, eventType, topic string, data map[string]any, occurred time.Time) error {
 	if data == nil {
 		data = map[string]any{}
 	}
-	occurred := time.Now().UTC()
+	if c.notOurs(topic, eventType, data) {
+		c.metrics.IncSkipped()
+		return nil
+	}
 	mappedType, entityType, entityID := mapEvent(eventType, data)
 	if mappedType == "" {
 		// Unrecognized event type: dead-letter it instead of silently
@@ -176,6 +222,29 @@ func (c *Consumer) projectEvent(ctx context.Context, eventID, eventType, topic s
 		c.maybeRebuildLotsForBatch(ctx, bid, data, mappedType)
 	}
 	return nil
+}
+
+// isSharedTopic reports whether topic is the shared operations topic, where
+// unmapped events are normal and must not be dead-lettered.
+func (c *Consumer) isSharedTopic(topic string) bool {
+	t := strings.TrimSpace(c.cfg.OperationsTopic)
+	if t == "" {
+		return false
+	}
+	// A topic also configured as one of ours (misconfiguration) keeps the
+	// dead-letter behaviour, so contract drift there stays visible.
+	for _, own := range []string{c.cfg.SupplyChainTopic, c.cfg.ProductionTopic, c.cfg.QualityTopic} {
+		if strings.TrimSpace(own) == t {
+			return false
+		}
+	}
+	return topic == t
+}
+
+// skipWithoutEntity lists mapped events that are routinely sent without a
+// coffee batch number and are then simply not ours.
+func skipWithoutEntity(eventType string) bool {
+	return eventType == "warehouse.movement.posted"
 }
 
 func (c *Consumer) maybeRebuildLotsForBatch(ctx context.Context, batchID string, data map[string]any, mappedType string) {
@@ -297,6 +366,23 @@ func mapEvent(eventType string, data map[string]any) (mappedType, entityType, en
 		}
 		bid, _ := strField(data, "batch_business_id")
 		return "COA_ISSUED", "batch", bid
+	case "qc.batch.held":
+		// A hold, reject or rework decision, manual or raised automatically by
+		// an out-of-spec result. Blocks QR publish until a later release.
+		bid, _ := strField(data, "batch_business_id")
+		return "QC_HELD", "batch", bid
+	case "qc.batch.released":
+		// Sent only once a person has signed the release.
+		bid, _ := strField(data, "batch_business_id")
+		return "QC_RELEASED", "batch", bid
+	case "warehouse.movement.posted":
+		// Every warehouse stock move (receipt, issue, transfer, production
+		// consume/output, pick, adjustment) goes through this one event, so
+		// warehouse.production.consumed/output are deliberately not mapped:
+		// they would record the same move twice. Movements without a batch
+		// number are skipped by the caller.
+		bid, _ := strField(data, "batch_business_id")
+		return "STOCK_MOVED", "batch", bid
 	default:
 		return "", "", ""
 	}
@@ -328,6 +414,8 @@ func sourceFor(eventType string) string {
 		return "iag-mes"
 	case strings.HasPrefix(eventType, "qc."):
 		return "iag-quality-control"
+	case strings.HasPrefix(eventType, "warehouse."):
+		return "iag-warehouse"
 	default:
 		return "iag-supply-chain"
 	}

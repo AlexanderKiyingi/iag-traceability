@@ -78,7 +78,7 @@ func resolvePublicQR(ctx context.Context, st *store.Store, token, baseURL string
 	payload := &PublicPayload{
 		Brand:     "IAG Africa Coffee Park",
 		LotID:     qr.LotBusinessID,
-		Standards: []string{"ISO 22005:2007", "GS1 EPCIS 2.0", "EU Reg. 2023/1115", "SCA Protocol"},
+		Standards: PublicStandards(),
 		PublicURL: publicURL,
 		Status:    "composed",
 	}
