@@ -88,3 +88,48 @@ func TestHandleMessage_Integration(t *testing.T) {
 		t.Fatalf("counters = %+v, want consumed=2 projected=1 dead=1 deduped=2", snap)
 	}
 }
+
+func envMsg(t *testing.T, topic, id, source, eventType string, data map[string]any) kafka.Message {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{"id": id, "type": eventType, "source": source, "data": data})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	return kafka.Message{Topic: topic, Value: raw}
+}
+
+// TestDuplicateFacts_Integration: SCM's Kafka copy of a fact the SCM copy
+// already brings is not recorded, and production's double-sent run completion
+// is recorded once.
+func TestDuplicateFacts_Integration(t *testing.T) {
+	pool := testdb.Pool(t)
+	st := store.New(pool)
+	c := New(Config{SupplyChainTopic: "iag.supply-chain", ProductionTopic: "iag.production", SCMCopied: true}, st, nil, metrics.New(), nil)
+	ctx := context.Background()
+
+	intake := map[string]any{"batch_business_id": "BAT-D1", "kg": 100}
+	if err := c.handleMessage(ctx, envMsg(t, "iag.supply-chain", "k-1", "iag.supply-chain", "scm.intake.received", intake)); err != nil {
+		t.Fatal(err)
+	}
+	if got := count(t, pool, `SELECT COUNT(*)::int FROM trace_events WHERE entity_business_id='BAT-D1'`); got != 0 {
+		t.Fatalf("SCM intake by Kafka recorded %d rows, want 0 while the copy runs", got)
+	}
+	// This service's own QR event is still recorded.
+	qr := map[string]any{"lot_business_id": "LOT-D1", "public_token": "t"}
+	if err := c.handleMessage(ctx, envMsg(t, "iag.supply-chain", "k-2", "iag.traceability", "scm.lot.qr_published", qr)); err != nil {
+		t.Fatal(err)
+	}
+	if got := count(t, pool, `SELECT COUNT(*)::int FROM trace_events WHERE entity_business_id='LOT-D1'`); got != 1 {
+		t.Fatalf("own qr_published rows = %d, want 1", got)
+	}
+
+	run := map[string]any{"batch_business_id": "BAT-D2", "process": "hulling", "run_id": "run-1", "version": 5}
+	for _, id := range []string{"p-1", "p-2"} {
+		if err := c.handleMessage(ctx, envMsg(t, "iag.production", id, "iag-production", "mes.run.completed", run)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := count(t, pool, `SELECT COUNT(*)::int FROM trace_events WHERE entity_business_id='BAT-D2' AND event_type='RUN_COMPLETE'`); got != 1 {
+		t.Fatalf("double-sent completion recorded %d times, want 1", got)
+	}
+}

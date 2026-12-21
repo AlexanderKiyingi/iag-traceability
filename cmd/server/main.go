@@ -133,6 +133,15 @@ func main() {
 	// Kafka is not configured.
 	notifier := notify.New(notify.Config{Brokers: cfg.KafkaBrokers, ClientID: cfg.KafkaClientID})
 	defer func() { _ = notifier.Close() }()
+
+	// SCM custody sync: copy SCM's public.trace_events / lot_qr_codes in, since
+	// nothing relays SCM's outbox and service auth is refused. Errors are
+	// logged and retried each tick; they never stop the server.
+	var scmSyncer *scmsync.Syncer
+	if cfg.SCMSyncEnabled {
+		scmSyncer = startSCMSync(ctx, cfg, pool, st, notifier)
+	}
+
 	consumerMetrics := metrics.New()
 	if len(cfg.KafkaBrokers) > 0 {
 		kc := consumer.New(consumer.Config{
@@ -142,6 +151,9 @@ func main() {
 			ProductionTopic:  cfg.KafkaProductionTopic,
 			QualityTopic:     cfg.KafkaQualityTopic,
 			OperationsTopic:  cfg.KafkaOperationsTopic,
+			// Only when the copy started: SCM_SYNC_ENABLED with no source
+			// configured copies nothing, and Kafka is then the only path.
+			SCMCopied: scmSyncer != nil,
 			// Story-updated events from projections are enqueued to the
 			// transactional outbox and delivered by the relay below.
 		}, st, scm, consumerMetrics, kafkabus.NewOutboxEmitter(st))
@@ -154,14 +166,6 @@ func main() {
 		// Relay: drain the transactional outbox to Kafka. Only runs when a
 		// broker is configured; otherwise events accumulate durably until it is.
 		go kafkabus.NewRelay(st, kafkaPub).Run(ctx)
-	}
-
-	// SCM custody sync: copy SCM's public.trace_events / lot_qr_codes in, since
-	// nothing relays SCM's outbox and service auth is refused. Errors are
-	// logged and retried each tick; they never stop the server.
-	var scmSyncer *scmsync.Syncer
-	if cfg.SCMSyncEnabled {
-		scmSyncer = startSCMSync(ctx, cfg, pool, st, notifier)
 	}
 
 	// L2 notarization / L3 anchoring. Opt-in (ANCHOR_ENABLED): a signer attests a
