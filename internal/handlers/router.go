@@ -87,6 +87,7 @@ func NewRouter(deps RouterDeps) *gin.Engine {
 		admin.Use(appmw.RequirePermission("audit.view_api_log"))
 		{
 			admin.GET("/audit-logs", api.ListAPIAuditLogs)
+			admin.GET("/settings", gin.WrapF(SettingsRegistry(api.Cfg).Handler()))
 			admin.GET("/monitoring/summary", api.AdminMonitoringSummary)
 			admin.GET("/monitoring/activity", api.AdminMonitoringActivity)
 			admin.GET("/monitoring/dead-letters", api.AdminDeadLetters)
