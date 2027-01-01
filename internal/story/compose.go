@@ -46,12 +46,54 @@ func RebuildStoredLot(ctx context.Context, st *store.Store, lotBusinessID, publi
 	return true, nil
 }
 
-// RebuildLotProjection composes a public coffee story from trace events + SCM lot snapshot.
+// RebuildLotProjection composes a public coffee story from trace events + SCM
+// lot snapshot, then lays the lot's hand-edited story override (if any) on top.
 func RebuildLotProjection(ctx context.Context, st *store.Store, scm *scmclient.Client, lotBusinessID, publicURL string) (map[string]any, error) {
+	composed, err := composeLotProjection(ctx, st, scm, lotBusinessID, publicURL)
+	if err != nil {
+		return nil, err
+	}
+	if err := applyStoredOverride(ctx, st, lotBusinessID, composed); err != nil {
+		return nil, err
+	}
+	return composed, nil
+}
+
+// applyStoredOverride reads the lot's override and applies it to story.
+func applyStoredOverride(ctx context.Context, st *store.Store, lotBusinessID string, story map[string]any) error {
+	if st == nil || story == nil {
+		return nil
+	}
+	ov, err := st.GetStoryOverride(ctx, lotBusinessID)
+	if err != nil {
+		return err
+	}
+	ApplyStoryOverride(story, ov)
+	return nil
+}
+
+// ApplyStoryOverride lays a hand-edited override over a composed story: the
+// override's story_title / story_body win, everything else the composer
+// produced stays. A nil override changes nothing; clearing an override strips
+// the keys from the stored projection in the same transaction
+// (store.SetStoryOverride), so no stale value lingers in the fallback.
+func ApplyStoryOverride(story map[string]any, ov *store.StoryOverride) {
+	if story == nil || ov == nil {
+		return
+	}
+	if ov.StoryTitle != nil {
+		story["story_title"] = *ov.StoryTitle
+	}
+	if ov.StoryBody != nil {
+		story["story_body"] = *ov.StoryBody
+	}
+}
+
+func composeLotProjection(ctx context.Context, st *store.Store, scm *scmclient.Client, lotBusinessID, publicURL string) (map[string]any, error) {
 	story := map[string]any{
 		"brand":      "IAG Africa Coffee Park",
 		"public_url": publicURL,
-		"standards":  []string{"ISO 22005:2007", "GS1 EPCIS 2.0", "EU Reg. 2023/1115", "SCA Protocol"},
+		"standards":  PublicStandards(),
 		"product":    map[string]any{"origin_country": "Uganda"},
 		"lot":        map[string]any{"business_id": lotBusinessID},
 	}
@@ -65,9 +107,9 @@ func RebuildLotProjection(ctx context.Context, st *store.Store, scm *scmclient.C
 			return preview, nil
 		}
 		if lot, err := scm.GetExportLot(ctx, lotBusinessID); err == nil {
+			// No buyer: who bought a lot is commercial, not the consumer's story.
 			story["lot"] = map[string]any{
 				"business_id": lot.BusinessID,
-				"buyer_name":  lot.BuyerName,
 				"destination": lot.Destination,
 				"batch_ids":   lot.BatchIDs,
 			}
@@ -279,6 +321,7 @@ func redactPublicEntity(entry map[string]any) {
 // sanitizePreviewEntities redacts the farmers/farms arrays of an SCM preview,
 // which is otherwise returned verbatim and bypasses per-entity enrichment.
 func sanitizePreviewEntities(preview map[string]any) {
+	stripCommercial(preview)
 	for _, key := range []string{"farmers", "farms"} {
 		switch arr := preview[key].(type) {
 		case []map[string]any:
@@ -396,6 +439,10 @@ func journeyStage(eventType string) string {
 		return "Lab"
 	case "LOT_QR_PUBLISHED", "LOT_ASSEMBLED":
 		return "Export"
+	case CustodyTransferred, CustodyInTransit, CustodyReceived:
+		// Only the stage reaches the public journey — from/to name holders,
+		// which may be commercial counterparties, and stay out of it.
+		return "Custody"
 	default:
 		return eventType
 	}
@@ -407,5 +454,31 @@ func defaultJourney() []map[string]any {
 		{"stage": "Wet mill", "source": "mes", "summary": "Processing"},
 		{"stage": "Lab", "source": "qc", "summary": "Quality analysis"},
 		{"stage": "Export", "source": "scm", "summary": "Export lot"},
+	}
+}
+
+// commercialKeys are fields the public story never carries, wherever they
+// appear in an upstream payload: who bought the coffee and on what terms.
+var commercialKeys = []string{"buyer_name", "buyer", "buyer_id", "buyer_ref", "customer", "customer_name",
+	"price", "unit_price", "contract_price", "contract_ref", "sales_order", "sales_order_id"}
+
+// stripCommercial removes commercialKeys from m and everything nested in it.
+func stripCommercial(v any) {
+	switch t := v.(type) {
+	case map[string]any:
+		for _, k := range commercialKeys {
+			delete(t, k)
+		}
+		for _, child := range t {
+			stripCommercial(child)
+		}
+	case []any:
+		for _, child := range t {
+			stripCommercial(child)
+		}
+	case []map[string]any:
+		for _, child := range t {
+			stripCommercial(child)
+		}
 	}
 }

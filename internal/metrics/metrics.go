@@ -14,6 +14,7 @@ type Counters struct {
 	failed       atomic.Int64
 	deadLettered atomic.Int64
 	deduped      atomic.Int64
+	skipped      atomic.Int64
 }
 
 func New() *Counters { return &Counters{} }
@@ -50,6 +51,14 @@ func (c *Counters) IncDeduped() {
 	}
 }
 
+// IncSkipped counts events that were read but are not ours: other services'
+// events on the shared operations topic, and stock moves with no batch.
+func (c *Counters) IncSkipped() {
+	if c != nil {
+		c.skipped.Add(1)
+	}
+}
+
 // Snapshot is a point-in-time read of the counters, JSON-serialisable for the
 // monitoring endpoint.
 type Snapshot struct {
@@ -58,6 +67,7 @@ type Snapshot struct {
 	Failed       int64 `json:"failed"`
 	DeadLettered int64 `json:"dead_lettered"`
 	Deduped      int64 `json:"deduped"`
+	Skipped      int64 `json:"skipped"`
 }
 
 func (c *Counters) Snapshot() Snapshot {
@@ -70,5 +80,6 @@ func (c *Counters) Snapshot() Snapshot {
 		Failed:       c.failed.Load(),
 		DeadLettered: c.deadLettered.Load(),
 		Deduped:      c.deduped.Load(),
+		Skipped:      c.skipped.Load(),
 	}
 }

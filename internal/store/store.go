@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"strconv"
 	"strings"
 	"time"
 
@@ -48,6 +49,9 @@ type TraceEvent struct {
 	Payload          map[string]any `json:"payload,omitempty"`
 	IdempotencyKey   *string        `json:"idempotency_key,omitempty"`
 	CreatedAt        time.Time      `json:"created_at"`
+	// Inserted is true when AppendEvent wrote a new row, false when an
+	// idempotency_key replay returned the existing one. Not serialised.
+	Inserted bool `json:"-"`
 }
 
 type AppendEventInput struct {
@@ -92,12 +96,12 @@ func (s *Store) AppendEvent(ctx context.Context, in AppendEventInput) (TraceEven
 		ON CONFLICT (idempotency_key) WHERE idempotency_key IS NOT NULL
 		DO UPDATE SET idempotency_key = EXCLUDED.idempotency_key
 		RETURNING id, occurred_at, event_type, entity_type, entity_business_id, entity_id,
-			source_service, created_at`,
+			source_service, created_at, (xmax = 0) AS inserted`,
 		in.OccurredAt, in.EventType, in.EntityType, in.EntityBusinessID, in.EntityID,
 		in.RelatedIDs, in.ActorUserID, in.SourceService, in.Payload, in.IdempotencyKey,
 	).Scan(
 		&ev.ID, &ev.OccurredAt, &ev.EventType, &ev.EntityType, &ev.EntityBusinessID, &ev.EntityID,
-		&ev.SourceService, &ev.CreatedAt,
+		&ev.SourceService, &ev.CreatedAt, &ev.Inserted,
 	)
 	ev.RelatedIDs = in.RelatedIDs
 	ev.Payload = in.Payload
@@ -124,23 +128,67 @@ func (s *Store) ListRecentEvents(ctx context.Context, limit int) ([]TraceEvent, 
 }
 
 func (s *Store) listEvents(ctx context.Context, entityType, businessID string, limit int) ([]TraceEvent, error) {
+	return s.ListEvents(ctx, EventFilter{EntityType: entityType, EntityBusinessID: businessID, Limit: limit})
+}
+
+// EventFilter narrows ListEvents. Every field is optional; the zero value is
+// the newest events across every entity (the global ledger).
+type EventFilter struct {
+	// EventTypes matches any of the listed types (OR).
+	EventTypes []string
+	// EntityType alone filters by entity class; together with
+	// EntityBusinessID it scopes the list to one entity, which is then read
+	// oldest-first (a chain of custody is read forwards).
+	EntityType       string
+	EntityBusinessID string
+	// From is inclusive, To is exclusive, both on occurred_at.
+	From *time.Time
+	To   *time.Time
+	// Limit is clamped to (0, 500]; 0 or out of range means 100.
+	Limit int
+}
+
+// ListEvents returns trace events matching f. A single-entity scope is ordered
+// oldest-first; every other list newest-first.
+func (s *Store) ListEvents(ctx context.Context, f EventFilter) ([]TraceEvent, error) {
+	limit := f.Limit
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
 	q := `
 		SELECT id, occurred_at, event_type, entity_type, entity_business_id, entity_id,
-			source_service, related_ids, payload, created_at
+			actor_user_id, source_service, related_ids, payload, created_at
 		FROM trace_events`
-	args := []any{}
-	scoped := entityType != "" && businessID != ""
-	if scoped {
-		q += ` WHERE entity_type = $1 AND entity_business_id = $2`
-		args = append(args, entityType, businessID)
-		q += ` ORDER BY occurred_at ASC LIMIT $3`
-	} else {
-		q += ` ORDER BY occurred_at DESC LIMIT $1`
+	var where []string
+	var args []any
+	arg := func(v any) string {
+		args = append(args, v)
+		return "$" + strconv.Itoa(len(args))
 	}
-	args = append(args, limit)
+	if f.EntityType != "" {
+		where = append(where, "entity_type = "+arg(f.EntityType))
+	}
+	if f.EntityBusinessID != "" {
+		where = append(where, "entity_business_id = "+arg(f.EntityBusinessID))
+	}
+	if len(f.EventTypes) > 0 {
+		where = append(where, "event_type = ANY("+arg(f.EventTypes)+"::text[])")
+	}
+	if f.From != nil {
+		where = append(where, "occurred_at >= "+arg(*f.From))
+	}
+	if f.To != nil {
+		where = append(where, "occurred_at < "+arg(*f.To))
+	}
+	if len(where) > 0 {
+		q += " WHERE " + strings.Join(where, " AND ")
+	}
+	if f.EntityType != "" && f.EntityBusinessID != "" {
+		q += " ORDER BY occurred_at ASC"
+	} else {
+		q += " ORDER BY occurred_at DESC"
+	}
+	q += " LIMIT " + arg(limit)
 
 	rows, err := s.pool.Query(ctx, q, args...)
 	if err != nil {
@@ -154,7 +202,7 @@ func (s *Store) listEvents(ctx context.Context, entityType, businessID string, l
 		var relatedIDs, payload map[string]any
 		if err := rows.Scan(
 			&ev.ID, &ev.OccurredAt, &ev.EventType, &ev.EntityType, &ev.EntityBusinessID, &ev.EntityID,
-			&ev.SourceService, &relatedIDs, &payload, &ev.CreatedAt,
+			&ev.ActorUserID, &ev.SourceService, &relatedIDs, &payload, &ev.CreatedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -348,4 +396,49 @@ func (s *Store) LotHasCOA(ctx context.Context, lotBusinessID string) (bool, erro
 
 func (s *Store) Ping(ctx context.Context) error {
 	return s.pool.Ping(ctx)
+}
+
+// BatchesOnQCHold returns the batches of a lot whose latest QC decision is a
+// hold (qc.batch.held: hold, reject or rework), in business-id order. A batch
+// with no QC decision at all is not on hold: lab grading and the CoA are
+// checked by the other publish gates.
+//
+// The lot's batches are the ones its LOT_ASSEMBLED events list, plus
+// extraBatchIDs (the batch list SCM returns for the lot, when SCM is reachable),
+// so a lot assembled before this service saw its event is still covered.
+func (s *Store) BatchesOnQCHold(ctx context.Context, lotBusinessID string, extraBatchIDs []string) ([]string, error) {
+	if extraBatchIDs == nil {
+		extraBatchIDs = []string{}
+	}
+	rows, err := s.pool.Query(ctx, `
+		WITH lot_batches AS (
+			SELECT jsonb_array_elements_text(related_ids->'batch_business_ids') AS bid
+			FROM trace_events
+			WHERE event_type = 'LOT_ASSEMBLED' AND entity_type = 'lot' AND entity_business_id = $1
+			  AND jsonb_typeof(related_ids->'batch_business_ids') = 'array'
+			UNION
+			SELECT unnest($2::text[])
+		), latest AS (
+			SELECT DISTINCT ON (entity_business_id) entity_business_id, event_type
+			FROM trace_events
+			WHERE entity_type = 'batch'
+			  AND event_type IN ('QC_HELD', 'QC_RELEASED')
+			  AND entity_business_id IN (SELECT bid FROM lot_batches)
+			ORDER BY entity_business_id, occurred_at DESC, created_at DESC
+		)
+		SELECT entity_business_id FROM latest WHERE event_type = 'QC_HELD'
+		ORDER BY entity_business_id`, lotBusinessID, extraBatchIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []string{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out = append(out, id)
+	}
+	return out, rows.Err()
 }

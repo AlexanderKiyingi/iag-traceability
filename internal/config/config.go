@@ -45,6 +45,9 @@ type Config struct {
 	KafkaSupplyChainTopic string
 	KafkaProductionTopic  string
 	KafkaQualityTopic     string
+	// KafkaOperationsTopic is the shared iag.operations topic, read for
+	// warehouse stock movements of coffee batches. Empty disables it.
+	KafkaOperationsTopic string
 
 	PublicRateLimitPerMin   float64
 	PublicRateBurst         int
@@ -67,6 +70,18 @@ type Config struct {
 	// /chain/verify endpoint walks it. Default false — the chain is opt-in so it
 	// does not affect event ingestion until a deployment enables it.
 	ChainEnabled bool
+
+	// --- SCM same-database custody sync (internal/scmsync) ---
+	// SCMSyncEnabled runs the background loop that copies SCM's
+	// public.trace_events (and lot_qr_codes) into this service. Default false.
+	SCMSyncEnabled bool
+	// SCMSyncInterval is the tick period. Default 60s.
+	SCMSyncInterval time.Duration
+	// SCMSyncSameDB reads SCM's tables through this service's own pool
+	// (schema-qualified public.*). Defaults to true when SCMDatabaseURL is empty.
+	SCMSyncSameDB bool
+	// SCMDatabaseURL points at a separate SCM database when SCMSyncSameDB is false.
+	SCMDatabaseURL string
 
 	// --- L2 notarization / L3 public anchoring (all opt-in) ---
 	// AnchorEnabled turns on the /v1/anchors API and the background notarizer.
@@ -114,6 +129,10 @@ func Load() (*Config, error) {
 		RedisURL:                getenv("REDIS_URL", "redis://127.0.0.1:6379/0"),
 		AutoMigrate:             getenv("AUTO_MIGRATE", "true") != "false",
 		ChainEnabled:            getenv("CHAIN_ENABLED", "false") == "true",
+		SCMSyncEnabled:          getEnvBool("SCM_SYNC_ENABLED", false),
+		SCMSyncInterval:         getEnvDuration("SCM_SYNC_INTERVAL", "60s"),
+		SCMDatabaseURL:          strings.TrimSpace(os.Getenv("SCM_DATABASE_URL")),
+		SCMSyncSameDB:           getEnvBool("SCM_SYNC_SAME_DB", strings.TrimSpace(os.Getenv("SCM_DATABASE_URL")) == ""),
 		AnchorEnabled:           getEnvBool("ANCHOR_ENABLED", false),
 		AnchorInterval:          getEnvDuration("ANCHOR_INTERVAL", "0s"),
 		AnchorSigningAlgo:       getenv("ANCHOR_SIGNING_ALGO", "none"),
@@ -145,11 +164,12 @@ func Load() (*Config, error) {
 		KafkaSupplyChainTopic:   getenv("KAFKA_SUPPLY_CHAIN_TOPIC", "iag.supply-chain"),
 		KafkaProductionTopic:    getenv("KAFKA_PRODUCTION_TOPIC", "iag.production"),
 		KafkaQualityTopic:       getenv("KAFKA_QUALITY_TOPIC", "iag.quality"),
+		KafkaOperationsTopic:    getenv("KAFKA_OPERATIONS_TOPIC", "iag.operations"),
 		PublicRateLimitPerMin:   getEnvFloat("PUBLIC_RATE_LIMIT", 60),
 		PublicRateBurst:         getEnvInt("PUBLIC_RATE_BURST", 10),
 		CacheTTL:                getEnvDuration("CACHE_TTL", "5m"),
 		StoryPlaceholderJourney: getEnvBool("STORY_PLACEHOLDER_JOURNEY", env != "production"),
-		TrustedProxies:          splitCSV(getenv("TRUSTED_PROXIES", "")),
+		TrustedProxies:          splitCSV(getenv("TRUSTED_PROXIES", strings.Join(PrivateNetworks, ","))),
 		PublicPreciseGeo:        getEnvBool("PUBLIC_PRECISE_GEO", false),
 	}
 
@@ -253,4 +273,36 @@ func getEnvBool(key string, def bool) bool {
 	default:
 		return def
 	}
+}
+
+// PrivateNetworks are the ranges a gateway on the platform's internal network
+// connects from. Trusting X-Forwarded-For from these by default lets the
+// public rate limiter see each visitor behind the gateway, instead of one
+// shared bucket for everyone; a client on the public internet is never in
+// them, so it still cannot forge its address.
+var PrivateNetworks = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8", "fc00::/7", "::1/128"}
+
+// PublicTraceURLConfigured reports whether QR links would point somewhere a
+// phone can reach. The default is a localhost address, and a QR printed with
+// it leads nowhere.
+func (c *Config) PublicTraceURLConfigured() bool {
+	u := strings.ToLower(strings.TrimSpace(c.PublicTraceBaseURL))
+	if u == "" {
+		return false
+	}
+	for _, local := range []string{"localhost", "127.0.0.1", "0.0.0.0", "[::1]"} {
+		if strings.Contains(u, local) {
+			return false
+		}
+	}
+	return true
+}
+
+// LocalEnvironment is development or test, where a localhost QR is fine.
+func (c *Config) LocalEnvironment() bool {
+	switch c.Environment {
+	case "", "development", "dev", "local", "test":
+		return true
+	}
+	return false
 }

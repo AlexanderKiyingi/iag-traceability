@@ -78,7 +78,7 @@ func resolvePublicQR(ctx context.Context, st *store.Store, token, baseURL string
 	payload := &PublicPayload{
 		Brand:     "IAG Africa Coffee Park",
 		LotID:     qr.LotBusinessID,
-		Standards: []string{"ISO 22005:2007", "GS1 EPCIS 2.0", "EU Reg. 2023/1115", "SCA Protocol"},
+		Standards: PublicStandards(),
 		PublicURL: publicURL,
 		Status:    "composed",
 	}
@@ -102,6 +102,10 @@ func resolvePublicQR(ctx context.Context, st *store.Store, token, baseURL string
 		}
 		payload.Status = "pending"
 	}
+	// The live compose already applied the override; the cached and pending
+	// fallbacks have not. Applying again is idempotent. A failed read leaves the story as composed
+	// rather than failing the scan.
+	_ = applyStoredOverride(ctx, st, qr.LotBusinessID, payload.Story)
 	return payload, nil
 }
 
